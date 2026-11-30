@@ -156,6 +156,76 @@ const ghost = await call('POST', '/orders', { token: buyer, json: { ticketTypeId
 const ghostFinal = ghost.status === 202 ? await waitOrder(buyer, ghost.body.id) : null;
 ok(ghost.status === 202 && ghostFinal?.status === 'REJECTED' && ghostFinal?.reason === 'TICKET_TYPE_NOT_FOUND', 'ticket type tidak ada -> diterima 202, lalu REJECTED (TICKET_TYPE_NOT_FOUND)', `status=${ghostFinal?.status} reason=${ghostFinal?.reason}`);
 
+// 5b. Pembayaran: RESERVED -> CONFIRMED (bayar), RESERVED -> CANCELLED (batal, stok kembali), serta kasus tolak.
+// Memakai user baru supaya jumlah POST ke /orders tetap di bawah batas 10/menit per user (di sini 8).
+const payer = await newUser('payer');
+const pa = await call('POST', '/orders', { token: payer, json: { ticketTypeId: tt2, quantity: 1 } });
+const pb = await call('POST', '/orders', { token: payer, json: { ticketTypeId: tt2, quantity: 1 } });
+const paRes = await waitOrder(payer, pa.body?.id);
+const pbRes = await waitOrder(payer, pb.body?.id);
+ok(paRes?.status === 'RESERVED' && !!paRes.expiresAt && paRes.paidAt === null && pbRes?.status === 'RESERVED', 'dua pesanan baru -> RESERVED dengan expiresAt, belum ada paidAt', `a=${paRes?.status} b=${pbRes?.status}`);
+const evBeforeRelease = await call('GET', `/events/${ev2.body.id}`, { token: payer });
+ok((await call('POST', `/orders/${pa.body.id}/pay`, { token: stranger })).status === 404, 'user lain membayar pesanan orang -> 404 (BOLA)');
+ok((await call('POST', `/orders/${pa.body.id}/pay`, { token: adminToken })).status === 404, 'admin tidak dapat membayar pesanan user -> 404');
+const paid = await call('POST', `/orders/${pa.body.id}/pay`, { token: payer });
+ok(paid.status === 200 && paid.body.status === 'CONFIRMED' && !!paid.body.paidAt, 'bayar pesanan RESERVED -> 200 CONFIRMED + paidAt', `status=${paid.body?.status}`);
+const tk = await call('GET', `/orders/${pa.body.id}/ticket`, { token: payer });
+ok(tk.status === 200 && /^TKT-[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}$/.test(tk.body?.ticketCode ?? '') && tk.body.quantity === 1 && tk.body.orderId === pa.body.id, 'e-tiket pesanan CONFIRMED -> 200 + kode TKT-XXXX-XXXX-XXXX', `kode=${tk.body?.ticketCode}`);
+const tk2 = await call('GET', `/orders/${pa.body.id}/ticket`, { token: payer });
+ok(tk2.status === 200 && tk2.body.ticketCode === tk.body.ticketCode, 'kode e-tiket tetap sama pada pemanggilan berikutnya');
+ok((await call('GET', `/orders/${pa.body.id}/ticket`, { token: stranger })).status === 404, 'user lain membaca e-tiket orang -> 404 (BOLA)');
+ok((await call('GET', `/orders/${pa.body.id}/ticket`, { token: adminToken })).status === 404, 'admin tidak dapat membaca kode e-tiket user -> 404');
+const paidAgain = await call('POST', `/orders/${pa.body.id}/pay`, { token: payer });
+ok(paidAgain.status === 200 && paidAgain.body.status === 'CONFIRMED', 'bayar ulang pesanan CONFIRMED -> 200 (idempoten)');
+const cancelPaid = await call('POST', `/orders/${pa.body.id}/cancel`, { token: payer });
+ok(cancelPaid.status === 409 && cancelPaid.body.error.code === 'ORDER_NOT_CANCELLABLE', 'batalkan pesanan CONFIRMED -> 409 ORDER_NOT_CANCELLABLE');
+const cancelled = await call('POST', `/orders/${pb.body.id}/cancel`, { token: payer });
+ok(cancelled.status === 200 && cancelled.body.status === 'CANCELLED', 'batalkan pesanan RESERVED -> 200 CANCELLED', `status=${cancelled.body?.status}`);
+const tkCancelled = await call('GET', `/orders/${pb.body.id}/ticket`, { token: payer });
+ok(tkCancelled.status === 409 && tkCancelled.body.error.code === 'ORDER_NOT_PAID', 'e-tiket pesanan CANCELLED -> 409 ORDER_NOT_PAID');
+const cancelAgain = await call('POST', `/orders/${pb.body.id}/cancel`, { token: payer });
+ok(cancelAgain.status === 200 && cancelAgain.body.status === 'CANCELLED', 'batalkan ulang -> 200 (idempoten)');
+const payCancelled = await call('POST', `/orders/${pb.body.id}/pay`, { token: payer });
+ok(payCancelled.status === 409 && payCancelled.body.error.code === 'ORDER_NOT_PAYABLE', 'bayar pesanan CANCELLED -> 409 ORDER_NOT_PAYABLE');
+ok((await call('POST', `/orders/${ghost.body.id}/pay`, { token: buyer })).status === 409, 'bayar pesanan REJECTED -> 409');
+ok((await call('POST', '/orders/bukan-uuid/pay', { token: payer })).status === 400, 'id pesanan bukan UUID -> 400');
+// Stok dikembalikan oleh sweeper Worker (default sampai 30 dtk): tunggu sampai available naik 1.
+let released = evBeforeRelease.body.ticketTypes[0].available;
+for (let t0 = Date.now(); Date.now() - t0 < 50000 && released === evBeforeRelease.body.ticketTypes[0].available; ) {
+  await sleep(3000);
+  released = (await call('GET', `/events/${ev2.body.id}`, { token: payer })).body.ticketTypes[0].available;
+}
+ok(released === evBeforeRelease.body.ticketTypes[0].available + 1, 'pembatalan mengembalikan 1 tiket ke stok (oleh Worker)', `available ${evBeforeRelease.body.ticketTypes[0].available} -> ${released}`);
+
+// 5c. Admin mengubah status event (PATCH /events/{id}). Memakai event baru agar tidak mengganggu pengujian lain.
+const evS = await call('POST', '/events', { token: adminToken, json: { name: `Status ${run}`, artist: 'T', venue: 'V', city: 'Medan', category: 'konser', startsAt: '2027-09-01T19:00:00+07:00', ticketTypes: [{ name: 'R', price: 50000, total: 5 }] } });
+const evSId = evS.body?.id;
+const evSTt = evS.body?.ticketTypes?.[0]?.id;
+const stBuyer = await newUser('statusbuyer');
+ok((await call('PATCH', `/events/${evSId}`, { token: userToken, json: { status: 'UPCOMING' } })).status === 403, 'user biasa PATCH /events/{id} -> 403');
+ok((await call('PATCH', `/events/${evSId}`, { json: { status: 'UPCOMING' } })).status === 401, 'PATCH /events/{id} tanpa token -> 401');
+ok((await call('PATCH', `/events/${evSId}`, { token: adminToken, json: { status: 'BUKAN_STATUS' } })).status === 400, 'status tidak dikenal -> 400');
+ok((await call('PATCH', `/events/${evSId}`, { token: adminToken, json: { status: 'UPCOMING', name: 'diganti' } })).status === 400, 'field selain status ditolak -> 400');
+ok((await call('PATCH', '/events/bukan-uuid', { token: adminToken, json: { status: 'UPCOMING' } })).status === 400, 'id event bukan UUID -> 400');
+ok((await call('PATCH', '/events/00000000-0000-4000-8000-000000000000', { token: adminToken, json: { status: 'UPCOMING' } })).status === 404, 'event tidak ada -> 404');
+const toUpcoming = await call('PATCH', `/events/${evSId}`, { token: adminToken, json: { status: 'UPCOMING' } });
+ok(toUpcoming.status === 200 && toUpcoming.body.status === 'UPCOMING', 'admin ON_SALE -> UPCOMING (jeda penjualan)', `status=${toUpcoming.body?.status}`);
+ok((await call('GET', `/events/${evSId}`, { token: stBuyer })).body?.status === 'UPCOMING', 'perubahan status terlihat oleh pembeli');
+const blocked = await call('POST', '/orders', { token: stBuyer, json: { ticketTypeId: evSTt, quantity: 1 } });
+const blockedFinal = blocked.status === 202 ? await waitOrder(stBuyer, blocked.body.id) : null;
+ok(blocked.status === 202 && blockedFinal?.status === 'REJECTED' && blockedFinal?.reason === 'EVENT_NOT_ON_SALE', 'pesan saat event UPCOMING -> REJECTED (EVENT_NOT_ON_SALE)', `status=${blockedFinal?.status} reason=${blockedFinal?.reason}`);
+const reopened = await call('PATCH', `/events/${evSId}`, { token: adminToken, json: { status: 'ON_SALE' } });
+ok(reopened.status === 200 && reopened.body.status === 'ON_SALE', 'admin UPCOMING -> ON_SALE (buka lagi penjualan)');
+const reopenedOrder = await call('POST', '/orders', { token: stBuyer, json: { ticketTypeId: evSTt, quantity: 1 } });
+const reopenedFinal = reopenedOrder.status === 202 ? await waitOrder(stBuyer, reopenedOrder.body.id) : null;
+ok(reopenedFinal?.status === 'RESERVED', 'setelah dibuka lagi, pesanan -> RESERVED', `status=${reopenedFinal?.status}`);
+ok((await call('PATCH', `/events/${evSId}`, { token: adminToken, json: { status: 'ON_SALE' } })).status === 200, 'status sama diterima (idempoten) -> 200');
+const ended = await call('PATCH', `/events/${evSId}`, { token: adminToken, json: { status: 'ENDED' } });
+ok(ended.status === 200 && ended.body.status === 'ENDED', 'admin ON_SALE -> ENDED');
+const revive = await call('PATCH', `/events/${evSId}`, { token: adminToken, json: { status: 'ON_SALE' } });
+ok(revive.status === 409 && revive.body.error.code === 'EVENT_STATUS_FINAL', 'ENDED bersifat final: kembali ke ON_SALE -> 409 EVENT_STATUS_FINAL');
+ok((await call('PATCH', `/events/${evSId}`, { token: adminToken, json: { status: 'ENDED' } })).status === 200, 'ENDED -> ENDED (idempoten) -> 200');
+
 // 6. Rate limiting per user pada /orders (dijalankan terakhir)
 const spammer = await newUser('spammer');
 const burst = await Promise.all(Array.from({ length: 15 }, () => call('POST', '/orders', { token: spammer, json: {} })));

@@ -63,9 +63,10 @@ DATABASE_URL='postgres://...' node scripts/create-admin.mjs penguji-admin@exampl
 
 ### Keterbatasan yang diketahui
 
-- Pembatalan pesanan, refund, dan pelepasan reservasi stok belum tersedia. Pesanan `PROCESSING_FAILED` dapat meninggalkan stok tertahan (kesalahan ke arah "kurang jual", bukan oversell).
+- E-tiket berupa kode dan QR saja: belum ada pemindai atau endpoint validasi di pintu masuk, jadi kode belum dapat ditandai "sudah dipakai". Satu pesanan memakai satu kode untuk semua tiketnya.
+- Pembayaran masih **simulasi** (`POST /orders/{id}/pay` tanpa penyedia pembayaran; tidak ada uang sungguhan). Refund belum tersedia, sehingga pesanan `CONFIRMED` tidak dapat dibatalkan. Stok dari pesanan yang dibatalkan atau kedaluwarsa dikembalikan Worker pada siklus sweeper berikutnya (default sampai 30 detik).
 - Rate limiter bersifat fail-open bila Redis mati (ketersediaan didahulukan).
-- Antarmuka web punya menu **Admin** (khusus role `admin`) untuk membuat event dan melihat status replika; fitur lain tetap bisa lewat API (`POST /events`, mutation `createEvent`, `GET /admin/upstreams`). Pembatalan pesanan belum ada di UI karena belum ada endpoint-nya.
+- Antarmuka web punya menu **Admin** (khusus role `admin`) untuk membuat event, mengubah status event, dan melihat status replika; fitur lain tetap bisa lewat API (`POST /events`, `PATCH /events/{id}`, mutation `createEvent`, `GET /admin/upstreams`).
 - Grant `password` untuk client publik (produksi sebaiknya Authorization Code + PKCE).
 
 ### Perubahan setelah freeze
@@ -138,9 +139,13 @@ sequenceDiagram
     W->>E: POST /internal/reservations (token client credentials)
     E->>D: UPDATE stok WHERE available >= qty (atomik)
     E-->>W: Reservasi berhasil / stok habis
-    W->>D: Set status CONFIRMED atau REJECTED
+    W->>D: Set status RESERVED (stok ditahan sampai expires_at) atau REJECTED
     K->>G: GET /orders/{id} (polling)
-    G-->>K: status akhir
+    G-->>K: RESERVED + expiresAt
+    K->>G: POST /orders/{id}/pay (simulasi)
+    G->>O: Teruskan ke Order Service
+    O->>D: UPDATE RESERVED menjadi CONFIRMED (bersyarat, sebelum expires_at)
+    O-->>K: 200 CONFIRMED
 ```
 
 Mengapa asinkron: saat penjualan dibuka, ribuan request tiba bersamaan. Order Service hanya menulis satu baris dan satu pesan antrian (cepat), sedangkan pemrosesan stok yang berat dilakukan Worker dengan laju terkendali, sehingga Event Service dan database tidak jebol. Tiket tidak terjual ganda karena pengurangan stok atomik di database dan reservasi berkunci `orderId`, jadi job yang terkirim dua kali atau di-retry tidak mengurangi stok dua kali.
@@ -155,7 +160,7 @@ Mengapa asinkron: saat penjualan dibuka, ribuan request tiba bersamaan. Order Se
 | Pesan terkirim dua kali / job diproses ulang | Aman: Worker melewati pesanan yang sudah bukan `PENDING`, dan reservasi stok idempoten. |
 | Worker dimatikan (SIGTERM) | Job yang sedang berjalan diselesaikan dulu; job lain tetap di antrian (Redis memakai AOF di Compose). |
 
-Batasan yang diketahui (untuk dibahas di laporan): jika Event Service sempat berhasil mereservasi tetapi responsnya hilang lalu semua percobaan gagal, stok bisa tertahan untuk pesanan `REJECTED` (kesalahan ke arah "kurang jual", bukan oversell). Endpoint pelepasan reservasi belum dibuat.
+Batasan yang diketahui (untuk dibahas di laporan): jika Event Service sempat berhasil mereservasi tetapi responsnya hilang lalu semua percobaan gagal, stok bisa tertahan untuk pesanan `REJECTED` (kesalahan ke arah "kurang jual", bukan oversell). Pelepasan stok ditangani Worker lewat endpoint internal `POST /internal/reservations/{orderId}/release` (idempoten; dicoba ulang oleh sweeper bila gagal), dipakai saat pesanan dibatalkan, kedaluwarsa, atau gagal diproses.
 
 ## Teknologi
 
@@ -198,7 +203,7 @@ node scripts/smoke.mjs                       # melawan http://localhost:8080
 BASE_URL=https://tp-gateway-production-9a0d.up.railway.app node scripts/smoke.mjs
 ```
 
-Smoke test memeriksa autentikasi, otorisasi, GraphQL, load balancing, 30 pemesanan bersamaan terhadap stok 10 (diterima `202`, lalu menunggu Worker: tepat 10 `CONFIRMED`, 20 `REJECTED`), idempotensi, dan rate limit.
+Smoke test memeriksa autentikasi, otorisasi, GraphQL, load balancing, 30 pemesanan bersamaan terhadap stok 10 (diterima `202`, lalu menunggu Worker: tepat 10 `RESERVED`, 20 `REJECTED`), idempotensi, alur pembayaran (bayar -> `CONFIRMED` dan terbit e-tiket, bayar ulang idempoten, batal -> `CANCELLED` dan stok kembali, pesanan orang lain -> `404`, status tidak valid -> `409`), e-tiket (kode stabil, hanya pemilik, `409` bila belum dibayar), dan rate limit. Kedaluwarsa otomatis (`EXPIRED`) tidak diuji karena butuh `RESERVATION_TTL_SECONDS` pendek; cek manual dengan menurunkan nilainya lalu menunggu sweeper.
 
 ### Tanpa Docker (pengembangan)
 
@@ -271,11 +276,17 @@ Spesifikasi lengkap: [`docs/openapi.yaml`](docs/openapi.yaml). Skema GraphQL bes
 | GET | `/admin/upstreams` | admin | Daftar replika upstream dan kesehatannya (bukti service discovery) |
 | GET | `/events` | `events:read` | Daftar event (filter `q`, `city`, `category`, `status`, `onlyAvailable`, `limit`, `offset`) |
 | GET | `/events/{id}` | `events:read` | Detail event dan jenis tiket |
-| POST | `/events` | admin, `events:write` | Buat event |
+| POST | `/events` | admin, `events:write` | Buat event. Cukup `events:write` (tidak perlu `events:read`); scope dicek per method di gateway. Nama scope memakai bentuk jamak: `events:write`, bukan `event:write` |
+| PATCH | `/events/{id}` | admin, `events:write` | Ubah status event (body `{"status":"UPCOMING\|ON_SALE\|ENDED\|CANCELLED"}`). `UPCOMING` dan `ON_SALE` bisa saling berganti; `ENDED` dan `CANCELLED` final (`409 EVENT_STATUS_FINAL`). Status sama diterima (idempoten) |
 | POST | `/graphql` | `events:read` | Katalog via GraphQL; mutation `createEvent` khusus admin |
-| POST | `/orders` | `orders:write` | Pesan tiket. Asinkron: `202` + status `PENDING`; pantau lewat `Location` |
+| POST | `/orders` | `orders:write` | Pesan tiket. Asinkron: `202` + status `PENDING`; pantau lewat `Location` sampai `RESERVED` (stok ditahan) atau `REJECTED` |
 | GET | `/orders` | `orders:read` | Daftar pesanan sendiri |
-| GET | `/orders/{id}` | `orders:read` | Detail pesanan dan status akhir `CONFIRMED`/`REJECTED` (pemilik atau admin) |
+| GET | `/orders/{id}` | `orders:read` | Detail pesanan: status, `expiresAt`, `paidAt` (pemilik atau admin) |
+| POST | `/orders/{id}/pay` | `orders:write` | Bayar (simulasi): `RESERVED` menjadi `CONFIRMED` sebelum `expiresAt`. Idempoten; `409` bila kedaluwarsa atau status tidak sesuai |
+| GET | `/orders/{id}/ticket` | `orders:read` | E-tiket: `ticketCode` (format `TKT-XXXX-XXXX-XXXX`, isi QR) untuk pesanan `CONFIRMED`. Hanya pemilik (lainnya `404`); `409` bila belum dibayar |
+| POST | `/orders/{id}/cancel` | `orders:write` | Batalkan pesanan `RESERVED` menjadi `CANCELLED`, stok dikembalikan. Idempoten; `409` bila sudah dibayar |
+
+**Status pesanan:** `PENDING` (antri) -> `RESERVED` (stok ditahan sampai `expiresAt`, default 15 menit via `RESERVATION_TTL_SECONDS`) -> `CONFIRMED` (dibayar). Jalur lain: `PENDING` -> `REJECTED` (stok habis, event tidak dijual, dll.), `RESERVED` -> `EXPIRED` (tidak dibayar tepat waktu), `RESERVED` -> `CANCELLED` (dibatalkan pembeli). Pay dan cancel hanya untuk pemilik pesanan; pesanan orang lain dijawab `404`.
 
 Endpoint `/internal/*` (reservasi stok) sengaja tidak dapat dijangkau lewat gateway (404) dan hanya menerima token `client_credentials`.
 
@@ -290,7 +301,7 @@ Format error seragam: `{"error":{"code":"...","message":"...","details":[...],"r
 | `/auth/register` | 20 per 5 menit per IP |
 | `/events` | 120/menit per pengguna |
 | `/graphql` | 60/menit per pengguna |
-| `POST /orders` | 10/menit per pengguna |
+| `POST /orders`, `/orders/{id}/pay`, `/orders/{id}/cancel` | 10/menit per pengguna (satu bucket untuk semua `POST` di `/orders`) |
 | `GET /orders` | 60/menit per pengguna |
 
 Batas lain: maksimum 4 tiket per pesanan; GraphQL kedalaman maksimum 5 dan field maksimum 100 (alias dihitung); `limit` halaman maksimum 50; body maksimum 100 KB di gateway.
@@ -332,7 +343,7 @@ Lengkap dengan placeholder di [`.env.example`](.env.example). Variabel wajib per
 | auth-service | `DATABASE_URL`, `ORDER_SERVICE_CLIENT_SECRET`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`; opsional `JWT_PRIVATE_JWK_B64`, `ACCESS_TOKEN_TTL_SECONDS` |
 | event-service | `DATABASE_URL`, `AUTH_JWKS_URL` |
 | order-service | `DATABASE_URL`, `AUTH_JWKS_URL`, `REDIS_URL` |
-| worker | `DATABASE_URL`, `REDIS_URL`, `AUTH_SERVICE_URLS`, `EVENT_SERVICE_URLS`, `ORDER_SERVICE_CLIENT_SECRET`; opsional `WORKER_CONCURRENCY`, `ORDER_JOB_ATTEMPTS`, `ORDER_JOB_BACKOFF_MS`, `ORDER_SWEEP_INTERVAL_MS`, `ORDER_STALE_SECONDS` |
+| worker | `DATABASE_URL`, `REDIS_URL`, `AUTH_SERVICE_URLS`, `EVENT_SERVICE_URLS`, `ORDER_SERVICE_CLIENT_SECRET`; opsional `WORKER_CONCURRENCY`, `ORDER_JOB_ATTEMPTS`, `ORDER_JOB_BACKOFF_MS`, `ORDER_SWEEP_INTERVAL_MS`, `ORDER_STALE_SECONDS`, `RESERVATION_TTL_SECONDS` |
 
 Semua service: `ENFORCE_SECRETS=true` membuat service menolak start jika secret kosong, terlalu pendek, atau masih default. **Wajib aktif pada deployment publik.** Buat kunci JWT dengan `npm run gen:jwk`.
 
@@ -342,6 +353,11 @@ Semua service: `ENFORCE_SECRETS=true` membuat service menolak start jika secret 
 2. Redis: salin URL ke `REDIS_URL` di **gateway, order-service, dan worker** (satu Redis yang sama). Message queue wajib Redis; bila memakai Redis sendiri, atur `maxmemory-policy noeviction`.
 3. Buat 5 service dari repo yang sama (`npm install`; start `node src/<service>.js`): `gateway`, `auth-service`, `event-service`, `order-service`, dan `worker` (`node src/worker.js`, tidak perlu domain publik). Isi `DISCOVERY=static` dan URL antarlayanan (`AUTH_JWKS_URL`, `AUTH_SERVICE_URLS`, `EVENT_SERVICE_URLS`, `ORDER_SERVICE_URLS`). Worker wajib memiliki `EVENT_SERVICE_URLS`, `AUTH_SERVICE_URLS`, dan `ORDER_SERVICE_CLIENT_SECRET` yang sama dengan auth-service. Isi `TRUST_PROXY=1` pada gateway, `ENFORCE_SECRETS=true` di semua service, dan `JWT_PRIVATE_JWK_B64` (hasil `npm run gen:jwk`) di auth-service. Ganti `ADMIN_PASSWORD` dan `ORDER_SERVICE_CLIENT_SECRET`.
 4. Hanya URL gateway yang diberikan kepada kelompok penguji.
+5. **Checklist sebelum pengujian (penyebab umum smoke test gagal di Railway):**
+   - **Worker harus berjalan.** Tanpa service `worker`, semua pesanan tertahan `PENDING` selamanya (tidak pernah `RESERVED`/`REJECTED`), stok tidak berkurang, bayar/batal ditolak `409`, dan beberapa pengujian ikut gagal. Cek log service `worker` memuat `worker berjalan`.
+   - **Replika.** `deploy.replicas: 2` di `docker-compose.yml` hanya berlaku di Docker Compose. Di Railway atur jumlah replika di Settings service (event-service dan order-service = 2), atau buat service kedua dan isi `EVENT_SERVICE_URLS` / `ORDER_SERVICE_URLS` dengan dua URL dipisah koma. Pada `DISCOVERY=static` dengan satu URL, `GET /admin/upstreams` tetap menampilkan 1 target meskipun Railway membagi beban ke beberapa replika; buktikan load balancing lewat header `X-Instance-Id` yang berbeda-beda.
+   - **Rate limit.** Pastikan `RATE_LIMIT_ORDER_PER_MIN` di gateway kembali ke 10 (atau nilai yang dicatat) setelah uji beban; bila dinaikkan tinggi, smoke test `rate limit /orders` akan gagal. Jika `REDIS_URL` di gateway salah, limiter fail-open atau memakai memori lokal per replika.
+   - **Sinkron dengan branch freeze.** Pastikan Railway membangun commit terbaru dari branch `freeze` (status `RESERVED`, `/pay`, `/cancel`, dan `/ticket` hanya ada di versi terbaru).
 
 **Catatan untuk penguji:** bila service baru saja di-deploy ulang atau lama tidak dipakai, panggil `GET /health` beberapa kali sebelum pengujian performa.
 
@@ -389,8 +405,8 @@ Gateway menyajikan antarmuka web (folder `public/`, tanpa build step, tanpa font
 | Daftar / Masuk | `POST /auth/register` dan OAuth2 password grant (client `ticketing-web`), dengan validasi di sisi klien. Token disimpan di `sessionStorage`; header menampilkan hitung mundur sesi (15 menit) dan memberi peringatan 1 menit sebelum habis. |
 | Katalog event | Kartu berbentuk tiket. Filter nama/artis (otomatis saat mengetik), kota, kategori, status, dan "hanya yang masih ada tiket"; paginasi 12 event per halaman (`GET /events`). |
 | Detail event dan pemesanan | Klik kartu untuk membuka `GET /events/{id}` dengan stok terbaru: pilih jenis tiket, atur jumlah (1-4, dibatasi stok), lihat total, lalu `POST /orders`. `Idempotency-Key` dipakai ulang saat percobaan yang sama belum pasti hasilnya (jaringan putus, klik ganda) dan dibuat baru setelah hasil pasti. Respons `429` menonaktifkan tombol sesuai `Retry-After`. Event non-`ON_SALE` tidak dapat dipesan dari UI. |
-| Pesanan saya | `GET /orders` dengan paginasi, ringkasan, dan filter status. Status `Menunggu` berubah otomatis (polling 2,5 detik). Klik baris untuk detail (`GET /orders/{id}`: tahapan, harga, waktu, alasan penolakan, salin ID). Lencana di menu menunjukkan jumlah pesanan yang masih menunggu. |
-| Admin (role `admin`) | **Buat event**: form dengan validasi yang sama seperti server, 1-10 jenis tiket dinamis, dan pratinjau kartu langsung (`POST /events`). **Status layanan**: replika upstream dan kesehatannya, muncul otomatis tiap 10 detik (`GET /admin/upstreams`). Menu ini tidak tampil untuk akun biasa. |
+| Pesanan saya | `GET /orders` dengan paginasi, ringkasan, dan filter status. Status `Diproses` berubah otomatis (polling 2,5 detik). Klik baris untuk detail (`GET /orders/{id}`: tahapan, harga, waktu, alasan penolakan, salin ID). Pesanan `Belum bayar` menampilkan hitung mundur `expiresAt`, tombol **Bayar sekarang** (pilih metode simulasi, `POST /orders/{id}/pay`) dan **Batalkan pesanan** (`POST /orders/{id}/cancel`). Status `Lunas`, `Ditolak`, `Kedaluwarsa`, dan `Dibatalkan` tampil sebagai tahap akhir. Pesanan `Lunas` punya tombol **Lihat e-tiket** (`GET /orders/{id}/ticket`): kartu e-tiket dengan detail event, kode tiket, dan kode QR yang digambar di browser oleh `public/qr.js` (tanpa pustaka atau layanan luar), serta tombol salin kode. | Lencana di menu menunjukkan jumlah pesanan yang diproses atau menunggu pembayaran. |
+| Admin (role `admin`) | **Buat event**: form dengan validasi yang sama seperti server, 1-10 jenis tiket dinamis, dan pratinjau kartu langsung (`POST /events`). **Kelola event**: daftar event dengan pilihan status penjualan (`PATCH /events/{id}`); perubahan ke `Selesai` atau `Dibatalkan` meminta klik konfirmasi karena bersifat final. **Status layanan**: replika upstream dan kesehatannya, muncul otomatis tiap 10 detik (`GET /admin/upstreams`). Menu ini tidak tampil untuk akun biasa. |
 | Tampilan | Tema terang/gelap (mengikuti sistem, dapat diganti manual), responsif sampai layar ponsel, fokus keyboard terlihat, `prefers-reduced-motion` dihormati. |
 | Replika | Footer menampilkan header `X-Instance-Id` dari respons terakhir (untuk melihat load balancing). |
 
@@ -430,7 +446,7 @@ Melihat log: `docker compose logs <nama-service>` (mis. `gateway`, `order-servic
 src/gateway.js  src/auth-service.js  src/event-service.js  src/order-service.js  src/worker.js
 src/lib/        common.js (app, error, log)  db.js  security.js (JWT, scope)  upstream.js (discovery, LB)
                 queue.js (message queue)  orders.js (skema order, pemroses order)
-public/         index.html  style.css  app.js  theme.js (antarmuka web, disajikan gateway)
+public/         index.html  style.css  app.js  qr.js  theme.js (antarmuka web, disajikan gateway)
 test/           orders.test.js  inventory.test.js  gateway-ratelimit.test.js  helpers.js
 docs/           openapi.yaml  schema.graphql  arsitektur.png  arsitektur.svg  keamanan-dan-protokol.md
 scripts/        smoke.mjs  gen-jwk.mjs  reset-test-data.mjs  create-admin.mjs

@@ -20,8 +20,8 @@ before(async () => {
 });
 after(() => { for (const c of children) c.kill('SIGKILL'); jwksServer.close(); });
 
-const tokenFor = (sub) =>
-  new SignJWT({ role: 'user', scope: 'events:read orders:read orders:write' })
+const tokenFor = (sub, scope = 'events:read orders:read orders:write', role = 'user') =>
+  new SignJWT({ role, scope })
     .setProtectedHeader({ alg: 'RS256', kid: 'k1' }).setSubject(sub).setIssuer('ticketing-auth').setAudience('ticketing-api')
     .setIssuedAt().setExpirationTime('10m').sign(privateKey);
 
@@ -79,4 +79,18 @@ test('POST /orders dibatasi per PENGGUNA: user A kena 429, user B tetap dilayani
   assert.deepEqual(await statuses(3, () => order(a)), [503, 503, 503]);
   assert.equal((await order(a)).status, 429);
   assert.equal((await order(b)).status, 503);
+});
+
+test('scope /events mengikuti method: POST cukup events:write, GET tetap butuh events:read', async () => {
+  const { base } = await startGateway();
+  const writeOnly = await tokenFor('admin-w', 'events:write', 'admin');
+  const call = (method, tok) => fetch(`${base}/events`, { method, headers: { authorization: `Bearer ${tok}`, 'content-type': 'application/json' }, body: method === 'GET' ? undefined : '{}' });
+  // Lolos gateway (upstream sengaja mati -> 503), bukan ditolak 403 karena kurang events:read.
+  assert.equal((await call('POST', writeOnly)).status, 503);
+  assert.equal((await call('PATCH', writeOnly)).status, 503);
+  assert.equal((await call('GET', writeOnly)).status, 403);
+  // Hanya events:read: tidak boleh menulis.
+  const readOnly = await tokenFor('user-r', 'events:read');
+  assert.equal((await call('POST', readOnly)).status, 403);
+  assert.equal((await call('GET', readOnly)).status, 503);
 });

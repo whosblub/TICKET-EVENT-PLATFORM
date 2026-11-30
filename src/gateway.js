@@ -165,7 +165,11 @@ app.use('/.well-known', forward(pools.auth));
 app.use('/auth/me', auth, forward(pools.auth));
 
 // Terlindungi: token diperiksa di gateway (dan diperiksa ulang oleh tiap service, zero trust).
-app.use('/events', auth, requireScopes('events:read'), eventsLimiter, forward(pools.event));
+// Scope mengikuti method: baca (GET/HEAD/OPTIONS) -> events:read; tulis (POST/PATCH/...) -> events:write.
+// Token admin yang hanya berscope events:write tetap dapat membuat/mengubah event tanpa perlu events:read.
+const eventsScope = (req, res, next) =>
+  requireScopes(['GET', 'HEAD', 'OPTIONS'].includes(req.method) ? 'events:read' : 'events:write')(req, res, next);
+app.use('/events', auth, eventsScope, eventsLimiter, forward(pools.event));
 app.use('/graphql', auth, requireScopes('events:read'), graphqlLimiter, forward(pools.event));
 app.use('/orders', auth, (req, res, next) => (req.method === 'POST' ? orderWriteLimiter : orderReadLimiter)(req, res, next), forward(pools.order));
 

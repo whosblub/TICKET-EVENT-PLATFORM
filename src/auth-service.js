@@ -113,7 +113,7 @@ const oauthError = (res, status, error, description) => {
 const app = createApp('auth-service');
 app.get('/health', wrap(async (req, res) => {
   await pool.query('SELECT 1');
-  res.json({ status: 'ok', service: 'auth-service' });
+  res.json({ status: 'ok', service: 'auth-service', timestamp: new Date().toISOString() });
 }));
 
 app.get('/.well-known/jwks.json', (req, res) => {

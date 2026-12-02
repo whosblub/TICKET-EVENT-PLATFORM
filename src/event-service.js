@@ -200,7 +200,7 @@ const auth = authenticate(verify);
 
 app.get('/health', wrap(async (req, res) => {
   await pool.query('SELECT 1');
-  res.json({ status: 'ok', service: 'event-service' });
+  res.json({ status: 'ok', service: 'event-service', timestamp: new Date().toISOString() });
 }));
 
 app.get('/events', auth, requireScopes('events:read'), wrap(async (req, res) => {

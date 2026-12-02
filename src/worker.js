@@ -144,7 +144,7 @@ sweepTimer.unref();
 // ---- /health opsional: aktif bila PORT diatur (mis. Render Web Service). Di Docker Compose tidak dipakai. ----
 if (process.env.PORT) {
   const app = createApp('worker');
-  app.get('/health', (req, res) => res.json({ status: 'ok', service: 'worker', running: worker.isRunning() }));
+  app.get('/health', (req, res) => res.json({ status: 'ok', service: 'worker', running: worker.isRunning(), timestamp: new Date().toISOString() }));
   finishApp(app);
   app.listen(envInt('PORT', 4003), '0.0.0.0', () => log('info', 'health endpoint aktif', { port: envInt('PORT', 4003) }));
 }

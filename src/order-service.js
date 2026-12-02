@@ -44,7 +44,7 @@ const userOnly = requireRole('user', 'admin');
 
 app.get('/health', wrap(async (req, res) => {
   await pool.query('SELECT 1');
-  res.json({ status: 'ok', service: 'order-service' });
+  res.json({ status: 'ok', service: 'order-service', timestamp: new Date().toISOString() });
 }));
 
 const createSchema = createOrderSchema(MAX_TICKETS_PER_ORDER);

@@ -129,7 +129,7 @@ const app = createApp('gateway');
 app.use(cors({ origin: envList('CORS_ORIGINS', []).length ? envList('CORS_ORIGINS') : false, exposedHeaders: ['X-Request-Id', 'X-Instance-Id', 'Retry-After', 'RateLimit', 'RateLimit-Policy'] }));
 
 // Publik: sengaja minimal (tanpa alamat internal replika). Detail upstream ada di /admin/upstreams (khusus admin).
-app.get('/health', (req, res) => res.json({ status: 'ok', service: 'gateway' }));
+app.get('/health', (req, res) => res.json({ status: 'ok', service: 'gateway', timestamp: new Date().toISOString() }));
 
 // Antarmuka web sederhana (folder public/). Disajikan sebelum rate limit global agar aset statis tidak
 // menghabiskan kuota API. CSP khusus halaman ini: hanya skrip dan gaya dari origin sendiri; tanpa
